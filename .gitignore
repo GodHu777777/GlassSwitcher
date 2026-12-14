@@ -1,0 +1,10 @@
+# Compiled binaries & runtime config (distributed via GitHub Releases)
+GlassSwitcher.exe
+*.pdb
+*.log
+GlassSwitcherConfig.json
+dist/
+bin/
+obj/
+.vs/
+*.user
