@@ -360,7 +360,7 @@ namespace GlassSwitcher
             }
             if (validWins.Count == 0) return;
 
-            // Restore minimized windows if configured
+            // Phase 1: Restore minimized windows synchronously (when responsive) BEFORE stacking Z-order
             if (restoreMinimized)
             {
                 for (int i = validWins.Count - 1; i >= 0; i--)
@@ -390,40 +390,46 @@ namespace GlassSwitcher
             {
                 NativeMethods.AllowSetForegroundWindow(-1);
 
-                // Bring all windows of this app to the top together in MRU Z-order
-                IntPtr hdwp = NativeMethods.BeginDeferWindowPos(validWins.Count);
-                if (hdwp != IntPtr.Zero)
+                // Attach to all responsive target window threads (handles multi-thread apps like Windows Terminal & multi-process apps like cmd.exe)
+                for (int i = 0; i < validWins.Count; i++)
                 {
-                    IntPtr insertAfter = NativeMethods.HWND_TOP;
-                    for (int i = 0; i < validWins.Count; i++)
+                    IntPtr w = validWins[i];
+                    uint wPid;
+                    uint wThread = NativeMethods.GetWindowThreadProcessId(w, out wPid);
+                    if (wThread != 0 && wThread != curThread && wThread != fgThread && !attachedTargets.Contains(wThread) && IsWindowResponsive(w))
                     {
-                        IntPtr w = validWins[i];
-                        if (i == 0)
-                        {
-                            uint wPid;
-                            uint wThread = NativeMethods.GetWindowThreadProcessId(w, out wPid);
-                            if (wThread != 0 && wThread != curThread && !attachedTargets.Contains(wThread) && IsWindowResponsive(w))
-                            {
-                                if (NativeMethods.AttachThreadInput(curThread, wThread, true))
-                                    attachedTargets.Add(wThread);
-                            }
-                        }
-
-                        uint flags = NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE;
-                        if (i > 0) flags |= NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_ASYNCWINDOWPOS;
-
-                        IntPtr next = NativeMethods.DeferWindowPos(hdwp, w, insertAfter, 0, 0, 0, 0, flags);
-                        if (next != IntPtr.Zero)
-                            hdwp = next;
-                        insertAfter = w;
+                        if (NativeMethods.AttachThreadInput(curThread, wThread, true))
+                            attachedTargets.Add(wThread);
                     }
-                    NativeMethods.EndDeferWindowPos(hdwp);
                 }
 
-                // Focus primary window of the app
+                // Phase 2: Bring primary (most-recently-used) window to Z=0 and give it foreground focus FIRST
                 IntPtr primary = validWins[0];
+                NativeMethods.SetWindowPos(primary, NativeMethods.HWND_TOP, 0, 0, 0, 0,
+                    NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE);
                 NativeMethods.BringWindowToTop(primary);
                 NativeMethods.SetForegroundWindow(primary);
+
+                // Phase 3: Chain every remaining window of this app directly behind primary (Z=1, Z=2, ...)
+                // Because primary is already at Z=0, inserting immediately below primary places ALL windows of this app
+                // strictly above every other application without violating Windows' foreground lock or stealing focus!
+                IntPtr prev = primary;
+                for (int i = 1; i < validWins.Count; i++)
+                {
+                    IntPtr w = validWins[i];
+                    if (!NativeMethods.IsWindow(w)) continue;
+                    if (!restoreMinimized && NativeMethods.IsIconic(w)) continue;
+
+                    NativeMethods.SetWindowPos(w, prev, 0, 0, 0, 0,
+                        NativeMethods.SWP_NOSIZE | NativeMethods.SWP_NOMOVE | NativeMethods.SWP_NOACTIVATE);
+                    prev = w;
+                }
+
+                // Re-assert primary focus in case restoring or chaining shifted focus
+                if (NativeMethods.GetForegroundWindow() != primary)
+                {
+                    NativeMethods.SetForegroundWindow(primary);
+                }
                 RecordMru(primary);
             }
             finally
@@ -503,7 +509,10 @@ namespace GlassSwitcher
             wp.length = Marshal.SizeOf(typeof(NativeMethods.WINDOWPLACEMENT));
             if (NativeMethods.GetWindowPlacement(hwnd, ref wp) && wp.showCmd == NativeMethods.SW_SHOWMINIMIZED)
             {
-                NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_RESTORE);
+                if (IsWindowResponsive(hwnd))
+                    NativeMethods.ShowWindow(hwnd, NativeMethods.SW_RESTORE);
+                else
+                    NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_RESTORE);
             }
         }
 
