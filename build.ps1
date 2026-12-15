@@ -19,6 +19,8 @@ $argsList = @(
     "/reference:$wpf\PresentationCore.dll",
     "/reference:$wpf\PresentationFramework.dll",
     "/reference:$wpf\WindowsBase.dll",
+    "/reference:$wpf\UIAutomationClient.dll",
+    "/reference:$wpf\UIAutomationTypes.dll",
     "/reference:$fw\System.Xaml.dll",
     "/reference:$fw\System.Drawing.dll",
     "/reference:$fw\System.Windows.Forms.dll"

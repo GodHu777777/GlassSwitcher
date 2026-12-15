@@ -22,6 +22,7 @@ namespace GlassSwitcher
         private static WindowTracker _tracker;
         private static SwitcherWindow _window;
         private static KeyboardHook _hook;
+        private static TaskbarClickInterceptor _taskbarInterceptor;
         private static NotifyIcon _trayIcon;
         private static System.Windows.Application _wpfApp;
 
@@ -34,6 +35,13 @@ namespace GlassSwitcher
                 NativeMethods.SetProcessDpiAwarenessContext(NativeMethods.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             }
             catch { }
+
+            // Optional taskbar UIA matching self-test
+            if (args != null && args.Length >= 2 && args[0].Equals("--test-taskbar", StringComparison.OrdinalIgnoreCase))
+            {
+                RunTaskbarDiagnostic(args[1]);
+                return;
+            }
 
             // Optional benchmark mode to measure real end-to-end open + step latency
             if (args != null && args.Length >= 2 && args[0].Equals("--bench", StringComparison.OrdinalIgnoreCase))
@@ -67,6 +75,7 @@ namespace GlassSwitcher
 
                 SetupTrayIcon();
                 _hook = new KeyboardHook(OnSwitchActionFromHook);
+                _taskbarInterceptor = new TaskbarClickInterceptor(_config, _tracker, OnTaskbarMultiWindowClickFromHook);
 
                 _wpfApp.Exit += delegate
                 {
@@ -75,6 +84,66 @@ namespace GlassSwitcher
 
                 _wpfApp.Run();
             }
+        }
+
+        private static void RunTaskbarDiagnostic(string outLogPath)
+        {
+            _config = AppConfig.Load();
+            _config.TaskbarOneClick = true;
+            _tracker = new WindowTracker();
+            using (TaskbarClickInterceptor ti = new TaskbarClickInterceptor(_config, _tracker, null))
+            {
+                Stopwatch sw = Stopwatch.StartNew();
+                TaskbarButtonInfo[] btns = ti.RefreshSnapshotSync();
+                sw.Stop();
+                List<string> lines = new List<string>();
+                lines.Add(string.Format("Taskbar buttons={0} | RefreshMs={1:F2}", btns.Length, sw.Elapsed.TotalMilliseconds));
+                foreach (TaskbarButtonInfo b in btns)
+                {
+                    bool willIntercept = !string.IsNullOrEmpty(b.MatchedAppKey) && (b.LiveWindowCount >= 2 || b.ReportedCount >= 2);
+                    lines.Add(string.Format("[{0}] ({1,4},{2,4},{3,2}x{4,2}) | Live={5} Rep={6} | AppId={7} | Clean={8} -> Match={9}",
+                        willIntercept ? "1-CLICK" : "NATIVE ",
+                        b.Left, b.Top, b.Right - b.Left, b.Bottom - b.Top,
+                        b.LiveWindowCount, b.ReportedCount, b.AppId, b.CleanName,
+                        b.MatchedAppKey ?? "(none)"));
+                }
+                File.WriteAllLines(outLogPath, lines.ToArray());
+            }
+            _tracker.Dispose();
+        }
+
+        private static void OnTaskbarMultiWindowClickFromHook(string matchedAppKey, string taskbarAppId, string cleanName)
+        {
+            if (_wpfApp == null) return;
+            _wpfApp.Dispatcher.BeginInvoke(DispatcherPriority.Send, new Action(delegate
+            {
+                try
+                {
+                    List<AppGroup> groups = _tracker.GetAppGroups();
+                    AppGroup target = null;
+                    if (!string.IsNullOrEmpty(matchedAppKey))
+                    {
+                        foreach (AppGroup g in groups)
+                        {
+                            if (g.AppKey.Equals(matchedAppKey, StringComparison.OrdinalIgnoreCase))
+                            {
+                                target = g;
+                                break;
+                            }
+                        }
+                    }
+                    if (target == null)
+                    {
+                        target = WindowTracker.FindMatchingAppGroup(groups, taskbarAppId, cleanName);
+                    }
+                    if (target != null)
+                    {
+                        _tracker.ActivateAppGroup(target, _config.RestoreMinimized);
+                        if (_taskbarInterceptor != null) _taskbarInterceptor.RequestRefresh(150);
+                    }
+                }
+                catch { }
+            }));
         }
 
         private static void RunBenchmark(string outLogPath)
@@ -421,6 +490,18 @@ namespace GlassSwitcher
             };
             menu.Items.Add(restoreItem);
 
+            // macOS Dock one-click taskbar toggle
+            ToolStripMenuItem taskbarItem = new ToolStripMenuItem("任务栏单击展开全部窗口 (Mac Dock)");
+            taskbarItem.Checked = _config.TaskbarOneClick;
+            taskbarItem.Click += delegate
+            {
+                _config.TaskbarOneClick = !_config.TaskbarOneClick;
+                taskbarItem.Checked = _config.TaskbarOneClick;
+                _config.Save();
+                if (_taskbarInterceptor != null) _taskbarInterceptor.RequestRefresh(0);
+            };
+            menu.Items.Add(taskbarItem);
+
             // Auto-start with Windows toggle
             ToolStripMenuItem startupItem = new ToolStripMenuItem("开机自动启动");
             startupItem.Checked = IsStartupEnabled();
@@ -614,6 +695,7 @@ namespace GlassSwitcher
 
         private static void Cleanup()
         {
+            try { if (_taskbarInterceptor != null) _taskbarInterceptor.Dispose(); } catch { }
             try { if (_hook != null) _hook.Dispose(); } catch { }
             try { if (_tracker != null) _tracker.Dispose(); } catch { }
             try

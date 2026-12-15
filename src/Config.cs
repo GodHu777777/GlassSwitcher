@@ -25,12 +25,14 @@ namespace GlassSwitcher
         public ThemeSetting Theme { get; set; }
         public SizePreset Size { get; set; }
         public bool RestoreMinimized { get; set; }
+        public bool TaskbarOneClick { get; set; }
 
         public AppConfig()
         {
             Theme = ThemeSetting.Dark;
             Size = SizePreset.Standard;
             RestoreMinimized = true;
+            TaskbarOneClick = true;
         }
 
         public static string ConfigPath
@@ -99,6 +101,12 @@ namespace GlassSwitcher
                 {
                     cfg.RestoreMinimized = mRestore.Groups[1].Value.ToLowerInvariant() == "true";
                 }
+
+                Match mTaskbar = Regex.Match(text, "\"taskbar_one_click\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                if (mTaskbar.Success)
+                {
+                    cfg.TaskbarOneClick = mTaskbar.Groups[1].Value.ToLowerInvariant() == "true";
+                }
             }
             catch { }
             return cfg;
@@ -111,9 +119,10 @@ namespace GlassSwitcher
                 string themeStr = Theme == ThemeSetting.Light ? "light" : (Theme == ThemeSetting.Dark ? "dark" : "auto");
                 string sizeStr = Size == SizePreset.Compact ? "compact" : (Size == SizePreset.Large ? "large" : "standard");
                 string restoreStr = RestoreMinimized ? "true" : "false";
+                string taskbarStr = TaskbarOneClick ? "true" : "false";
                 string json = string.Format(
-                    "{{\r\n  \"theme\": \"{0}\",\r\n  \"size\": \"{1}\",\r\n  \"restore_minimized\": {2}\r\n}}\r\n",
-                    themeStr, sizeStr, restoreStr);
+                    "{{\r\n  \"theme\": \"{0}\",\r\n  \"size\": \"{1}\",\r\n  \"restore_minimized\": {2},\r\n  \"taskbar_one_click\": {3}\r\n}}\r\n",
+                    themeStr, sizeStr, restoreStr, taskbarStr);
                 File.WriteAllText(ConfigPath, json, Encoding.UTF8);
             }
             catch { }

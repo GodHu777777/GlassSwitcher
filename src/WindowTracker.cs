@@ -25,6 +25,10 @@ namespace GlassSwitcher
     {
         public string AppKey { get; set; }
         public string DisplayName { get; set; }
+        public string WindowAppId { get; set; }
+        public string Aumid { get; set; }
+        public string ExePath { get; set; }
+        public string ExeName { get; set; }
         public BitmapSource Icon { get; set; }
         public List<WindowItem> Windows { get; set; }
         public int BestMruRank { get; set; }
@@ -45,6 +49,7 @@ namespace GlassSwitcher
     {
         public uint Pid;
         public string AppKey;
+        public string WindowAppId;
         public string Aumid;
         public string ExePath;
     }
@@ -82,6 +87,8 @@ namespace GlassSwitcher
         private IntPtr _showHook;
         private IntPtr _uncloakHook;
         private BitmapSource _defaultAppIcon;
+
+        public event Action OnWindowsChanged;
 
         public WindowTracker()
         {
@@ -131,6 +138,8 @@ namespace GlassSwitcher
             {
                 RecordMru(hwnd);
                 WarmSingleWindow(hwnd);
+                Action cb = OnWindowsChanged;
+                if (cb != null) cb();
             }
         }
 
@@ -141,6 +150,8 @@ namespace GlassSwitcher
             if (IsEligibleWindow(hwnd))
             {
                 WarmSingleWindow(hwnd);
+                Action cb = OnWindowsChanged;
+                if (cb != null) cb();
             }
         }
 
@@ -181,9 +192,10 @@ namespace GlassSwitcher
             {
                 uint realPid;
                 string appKey;
+                string winAppId;
                 string aumid;
                 string exePath;
-                ResolveAppIdentity(hwnd, out realPid, out appKey, out aumid, out exePath);
+                ResolveAppIdentity(hwnd, out realPid, out appKey, out winAppId, out aumid, out exePath);
                 if (string.IsNullOrEmpty(appKey)) return;
 
                 lock (_cacheLock)
@@ -277,9 +289,10 @@ namespace GlassSwitcher
                 IntPtr hwnd = zOrderWindows[z];
                 uint realPid;
                 string appKey;
+                string winAppId;
                 string aumid;
                 string exePath;
-                ResolveAppIdentity(hwnd, out realPid, out appKey, out aumid, out exePath);
+                ResolveAppIdentity(hwnd, out realPid, out appKey, out winAppId, out aumid, out exePath);
                 if (string.IsNullOrEmpty(appKey)) continue;
 
                 int mruRank = GetMruRank(hwnd);
@@ -294,6 +307,10 @@ namespace GlassSwitcher
                     {
                         AppKey = appKey,
                         DisplayName = meta.DisplayName,
+                        WindowAppId = winAppId,
+                        Aumid = aumid,
+                        ExePath = exePath,
+                        ExeName = !string.IsNullOrEmpty(exePath) ? Path.GetFileNameWithoutExtension(exePath) : null,
                         Icon = meta.Icon,
                         BestMruRank = effectiveRank
                     };
@@ -304,6 +321,8 @@ namespace GlassSwitcher
                 {
                     if (effectiveRank < group.BestMruRank)
                         group.BestMruRank = effectiveRank;
+                    if (string.IsNullOrEmpty(group.WindowAppId) && !string.IsNullOrEmpty(winAppId))
+                        group.WindowAppId = winAppId;
                 }
 
                 string title = GetWindowTitle(hwnd);
@@ -516,7 +535,109 @@ namespace GlassSwitcher
             }
         }
 
-        private void ResolveAppIdentity(IntPtr hwnd, out uint realPid, out string appKey, out string aumid, out string exePath)
+        public static AppGroup FindMatchingAppGroup(List<AppGroup> groups, string taskbarAppId, string cleanTaskbarName)
+        {
+            if (groups == null || groups.Count == 0) return null;
+
+            string appId = taskbarAppId != null ? taskbarAppId.Trim() : string.Empty;
+            string cleanName = cleanTaskbarName != null ? cleanTaskbarName.Trim() : string.Empty;
+
+            // Tier 1: Exact AppUserModelID / AUMID / ExePath / Explorer ID match
+            if (!string.IsNullOrEmpty(appId))
+            {
+                bool isExplorerId = appId.Equals("Microsoft.Windows.Explorer", StringComparison.OrdinalIgnoreCase);
+                foreach (AppGroup g in groups)
+                {
+                    if (!string.IsNullOrEmpty(g.WindowAppId) && g.WindowAppId.Equals(appId, StringComparison.OrdinalIgnoreCase))
+                        return g;
+                    if (!string.IsNullOrEmpty(g.Aumid) && g.Aumid.Equals(appId, StringComparison.OrdinalIgnoreCase))
+                        return g;
+                    if (!string.IsNullOrEmpty(g.ExePath) && g.ExePath.Equals(appId, StringComparison.OrdinalIgnoreCase))
+                        return g;
+                    if (isExplorerId && !string.IsNullOrEmpty(g.ExeName) && g.ExeName.Equals("explorer", StringComparison.OrdinalIgnoreCase))
+                        return g;
+                }
+            }
+
+            // Tier 2: Exact DisplayName or ExeName match
+            if (!string.IsNullOrEmpty(cleanName))
+            {
+                foreach (AppGroup g in groups)
+                {
+                    if (!string.IsNullOrEmpty(g.DisplayName) && g.DisplayName.Equals(cleanName, StringComparison.OrdinalIgnoreCase))
+                        return g;
+                    if (!string.IsNullOrEmpty(g.ExeName) && g.ExeName.Equals(cleanName, StringComparison.OrdinalIgnoreCase))
+                        return g;
+                }
+            }
+
+            // Tier 3: Normalized token match (strips spaces, hyphens, underscores, dots)
+            string normName = NormalizeToken(cleanName);
+            string normIdTail = NormalizeToken(GetAppIdTail(appId));
+            foreach (AppGroup g in groups)
+            {
+                string normDisp = NormalizeToken(g.DisplayName);
+                string normExe = NormalizeToken(g.ExeName);
+                if (normName.Length >= 2 && (normName == normDisp || normName == normExe))
+                    return g;
+                if (normIdTail.Length >= 3 && (normIdTail == normDisp || normIdTail == normExe))
+                    return g;
+            }
+
+            // Tier 4: Edition prefix match (e.g. "Microsoft Edge" <-> "Microsoft Edge Beta")
+            if (cleanName.Length >= 3)
+            {
+                foreach (AppGroup g in groups)
+                {
+                    if (!string.IsNullOrEmpty(g.DisplayName) &&
+                        (g.DisplayName.StartsWith(cleanName, StringComparison.OrdinalIgnoreCase) ||
+                         cleanName.StartsWith(g.DisplayName, StringComparison.OrdinalIgnoreCase)))
+                        return g;
+                }
+            }
+
+            // Tier 5: Window title fallback
+            if (cleanName.Length >= 3)
+            {
+                foreach (AppGroup g in groups)
+                {
+                    foreach (WindowItem wi in g.Windows)
+                    {
+                        if (!string.IsNullOrEmpty(wi.Title) &&
+                            wi.Title.IndexOf(cleanName, StringComparison.OrdinalIgnoreCase) >= 0)
+                            return g;
+                    }
+                }
+            }
+
+            return null;
+        }
+
+        private static string GetAppIdTail(string appId)
+        {
+            if (string.IsNullOrEmpty(appId)) return string.Empty;
+            int slash = Math.Max(appId.LastIndexOf('\\'), appId.LastIndexOf('/'));
+            string s = slash >= 0 ? appId.Substring(slash + 1) : appId;
+            if (s.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) s = s.Substring(0, s.Length - 4);
+            int dot = s.LastIndexOf('.');
+            if (dot >= 0 && dot < s.Length - 1) s = s.Substring(dot + 1);
+            return s;
+        }
+
+        private static string NormalizeToken(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return string.Empty;
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char c = s[i];
+                if (char.IsLetterOrDigit(c))
+                    sb.Append(char.ToLowerInvariant(c));
+            }
+            return sb.ToString();
+        }
+
+        private void ResolveAppIdentity(IntPtr hwnd, out uint realPid, out string appKey, out string winAppId, out string aumid, out string exePath)
         {
             uint hostPid;
             NativeMethods.GetWindowThreadProcessId(hwnd, out hostPid);
@@ -529,6 +650,7 @@ namespace GlassSwitcher
                 {
                     realPid = cached.Pid;
                     appKey = cached.AppKey;
+                    winAppId = cached.WindowAppId;
                     aumid = cached.Aumid;
                     exePath = cached.ExePath;
                     return;
@@ -537,6 +659,7 @@ namespace GlassSwitcher
 
             realPid = hostPid;
             appKey = null;
+            winAppId = GetWindowAppUserModelId(hwnd);
             aumid = null;
             exePath = null;
 
@@ -587,10 +710,49 @@ namespace GlassSwitcher
                 {
                     Pid = hostPid,
                     AppKey = appKey,
+                    WindowAppId = winAppId,
                     Aumid = aumid,
                     ExePath = exePath
                 };
             }
+        }
+
+        private static string GetWindowAppUserModelId(IntPtr hwnd)
+        {
+            try
+            {
+                Guid iid = NativeMethods.IID_IPropertyStore;
+                NativeMethods.IPropertyStore store;
+                if (NativeMethods.SHGetPropertyStoreForWindow(hwnd, ref iid, out store) != 0 || store == null)
+                    return null;
+                try
+                {
+                    NativeMethods.PROPERTYKEY pk = new NativeMethods.PROPERTYKEY
+                    {
+                        fmtid = NativeMethods.FMTID_AppUserModel,
+                        pid = 5 // PKEY_AppUserModel_ID
+                    };
+                    NativeMethods.PROPVARIANT pv;
+                    if (store.GetValue(ref pk, out pv) == 0)
+                    {
+                        try
+                        {
+                            if (pv.vt == 31 && pv.p1 != IntPtr.Zero) // VT_LPWSTR
+                                return Marshal.PtrToStringUni(pv.p1);
+                        }
+                        finally
+                        {
+                            NativeMethods.PropVariantClear(ref pv);
+                        }
+                    }
+                }
+                finally
+                {
+                    Marshal.ReleaseComObject(store);
+                }
+            }
+            catch { }
+            return null;
         }
 
         private CachedAppMeta GetOrResolveMeta(IntPtr hwnd, string appKey, string aumid, string exePath)
